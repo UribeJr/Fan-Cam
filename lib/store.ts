@@ -10,7 +10,6 @@ import type { Member, PublicRoom, Room, Submission } from "./types";
 type RoomStore = Map<string, Room>;
 
 declare global {
-  // eslint-disable-next-line no-var
   var __fanCamRooms: RoomStore | undefined;
 }
 

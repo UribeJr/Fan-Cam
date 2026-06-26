@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Challenge, PublicRoom, Submission, TimelineItem } from "@/lib/types";
 
 type Session = {
@@ -46,6 +46,22 @@ export function FanCamApp() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
+  const refreshRoom = useCallback(async (nextSession: Session, options?: { quiet?: boolean }) => {
+    try {
+      const data = await requestJson<RoomResponse>(
+        `/api/rooms/${encodeURIComponent(nextSession.roomCode)}`
+      );
+      setRoom(data.room);
+      if (!options?.quiet) {
+        setError("");
+      }
+    } catch (requestError) {
+      if (!options?.quiet) {
+        setError(getErrorMessage(requestError));
+      }
+    }
+  }, []);
+
   useEffect(() => {
     const savedSession = window.localStorage.getItem(SESSION_KEY);
 
@@ -54,11 +70,15 @@ export function FanCamApp() {
     }
 
     const parsedSession = JSON.parse(savedSession) as Session;
-    setSession(parsedSession);
-    setName(parsedSession.memberName);
-    setJoinCode(parsedSession.roomCode);
-    void refreshRoom(parsedSession);
-  }, []);
+    const hydrationTimer = window.setTimeout(() => {
+      setSession(parsedSession);
+      setName(parsedSession.memberName);
+      setJoinCode(parsedSession.roomCode);
+      void refreshRoom(parsedSession);
+    }, 0);
+
+    return () => window.clearTimeout(hydrationTimer);
+  }, [refreshRoom]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
@@ -76,7 +96,7 @@ export function FanCamApp() {
     }, 3000);
 
     return () => window.clearInterval(timer);
-  }, [session]);
+  }, [refreshRoom, session]);
 
   useEffect(() => {
     return () => stopCamera();
@@ -93,26 +113,6 @@ export function FanCamApp() {
   const secondsLeft = activeChallenge
     ? Math.max(0, Math.ceil((new Date(activeChallenge.endsAt).getTime() - now) / 1000))
     : 0;
-
-  async function refreshRoom(nextSession = session, options?: { quiet?: boolean }) {
-    if (!nextSession) {
-      return;
-    }
-
-    try {
-      const data = await requestJson<RoomResponse>(
-        `/api/rooms/${encodeURIComponent(nextSession.roomCode)}`
-      );
-      setRoom(data.room);
-      if (!options?.quiet) {
-        setError("");
-      }
-    } catch (requestError) {
-      if (!options?.quiet) {
-        setError(getErrorMessage(requestError));
-      }
-    }
-  }
 
   async function handleCreateRoom(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -458,7 +458,11 @@ export function FanCamApp() {
           <button
             className="button secondary"
             type="button"
-            onClick={() => void refreshRoom(session)}
+            onClick={() => {
+              if (session) {
+                void refreshRoom(session);
+              }
+            }}
           >
             Refresh
           </button>
@@ -665,6 +669,7 @@ function CapturePanel({
 
       <div className="camera-frame">
         {photo ? (
+          // eslint-disable-next-line @next/next/no-img-element -- MVP previews use local data URLs from camera captures.
           <img alt="Your Fan Cam preview" src={photo} />
         ) : (
           <>
@@ -767,6 +772,7 @@ function TimelineCard({ item, memberName }: { item: TimelineItem; memberName: st
         <div className="photo-grid">
           {item.submissions.map((submission) => (
             <figure className="photo-card" key={submission.id}>
+              {/* eslint-disable-next-line @next/next/no-img-element -- MVP feed photos are stored as data URLs. */}
               <img alt={`${submission.memberName}'s Fan Cam`} src={submission.imageDataUrl} />
               <figcaption className="photo-meta">
                 <strong>{submission.memberName}</strong>
@@ -802,10 +808,18 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       ...init?.headers
     }
   });
-  const data = (await response.json()) as T | { error?: string };
+  const data = (await response.json()) as unknown;
 
   if (!response.ok) {
-    throw new Error("error" in data && data.error ? data.error : "Request failed.");
+    const message =
+      typeof data === "object" &&
+      data !== null &&
+      "error" in data &&
+      typeof data.error === "string"
+        ? data.error
+        : "Request failed.";
+
+    throw new Error(message);
   }
 
   return data as T;
