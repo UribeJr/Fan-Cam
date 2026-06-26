@@ -1,6 +1,8 @@
 "use client";
 
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Session as SupabaseAuthSession } from "@supabase/supabase-js";
+import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 import type { Challenge, PublicRoom, Submission, TimelineItem } from "@/lib/types";
 
 type Session = {
@@ -38,10 +40,15 @@ export function FanCamApp() {
   const [cameraError, setCameraError] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authSession, setAuthSession] = useState<SupabaseAuthSession | null>(null);
   const [isBusy, setIsBusy] = useState(false);
+  const [isAuthBusy, setIsAuthBusy] = useState(false);
   const [isCameraOn, setIsCameraOn] = useState(false);
   const [now, setNow] = useState(() => Date.now());
 
+  const supabase = useMemo(() => getSupabaseBrowserClient(), []);
+  const isSupabaseReady = Boolean(supabase);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -61,6 +68,33 @@ export function FanCamApp() {
       }
     }
   }, []);
+
+  useEffect(() => {
+    if (!supabase) {
+      return;
+    }
+
+    void supabase.auth.getSession().then(({ data }) => {
+      setAuthSession(data.session);
+      const email = data.session?.user.email;
+
+      if (email) {
+        setAuthEmail(email);
+      }
+    });
+
+    const {
+      data: { subscription }
+    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setAuthSession(nextSession);
+
+      if (nextSession?.user.email) {
+        setAuthEmail(nextSession.user.email);
+      }
+    });
+
+    return () => subscription.unsubscribe();
+  }, [supabase]);
 
   useEffect(() => {
     const savedSession = window.localStorage.getItem(SESSION_KEY);
@@ -99,6 +133,47 @@ export function FanCamApp() {
   }, [refreshRoom, session]);
 
   useEffect(() => {
+    if (!supabase || !session) {
+      return;
+    }
+
+    const channel = supabase
+      .channel(`fan-cam-room-${session.roomCode}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "challenges"
+        },
+        () => void refreshRoom(session, { quiet: true })
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "submissions"
+        },
+        () => void refreshRoom(session, { quiet: true })
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "room_members"
+        },
+        () => void refreshRoom(session, { quiet: true })
+      )
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [refreshRoom, session, supabase]);
+
+  useEffect(() => {
     return () => stopCamera();
   }, []);
 
@@ -116,6 +191,12 @@ export function FanCamApp() {
 
   async function handleCreateRoom(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+
+    if (isSupabaseReady && !authSession) {
+      setError("Sign in before creating a production room.");
+      return;
+    }
+
     setIsBusy(true);
     setError("");
     setNotice("");
@@ -147,6 +228,12 @@ export function FanCamApp() {
 
   async function handleJoinRoom(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+
+    if (isSupabaseReady && !authSession) {
+      setError("Sign in before joining a production room.");
+      return;
+    }
+
     setIsBusy(true);
     setError("");
     setNotice("");
@@ -174,6 +261,80 @@ export function FanCamApp() {
     } finally {
       setIsBusy(false);
     }
+  }
+
+  async function handleSendMagicLink(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    if (!supabase) {
+      return;
+    }
+
+    setIsAuthBusy(true);
+    setError("");
+    setNotice("");
+
+    try {
+      const redirectTo =
+        process.env.NEXT_PUBLIC_AUTH_REDIRECT_URL ||
+        process.env.NEXT_PUBLIC_APP_URL ||
+        window.location.origin;
+      const { error: signInError } = await supabase.auth.signInWithOtp({
+        email: authEmail,
+        options: {
+          emailRedirectTo: redirectTo
+        }
+      });
+
+      if (signInError) {
+        throw signInError;
+      }
+
+      setNotice("Check your email for a Fan Cam sign-in link.");
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
+    } finally {
+      setIsAuthBusy(false);
+    }
+  }
+
+  async function handleAnonymousSignIn() {
+    if (!supabase) {
+      return;
+    }
+
+    setIsAuthBusy(true);
+    setError("");
+    setNotice("");
+
+    try {
+      const { error: signInError } = await supabase.auth.signInAnonymously();
+
+      if (signInError) {
+        throw signInError;
+      }
+
+      setNotice("Signed in for this Fan Cam session.");
+    } catch (requestError) {
+      setError(
+        `${getErrorMessage(requestError)} If anonymous auth is disabled, use the email link instead.`
+      );
+    } finally {
+      setIsAuthBusy(false);
+    }
+  }
+
+  async function handleSignOut() {
+    if (!supabase) {
+      leaveRoom();
+      return;
+    }
+
+    setIsAuthBusy(true);
+    await supabase.auth.signOut();
+    setAuthSession(null);
+    setIsAuthBusy(false);
+    leaveRoom();
   }
 
   async function handleStartChallenge(event: FormEvent<HTMLFormElement>) {
@@ -328,9 +489,13 @@ export function FanCamApp() {
       return null;
     }
 
+    const currentMember = room.members.find(
+      (member) => member.name.toLowerCase() === session.memberName.toLowerCase()
+    );
+
     return {
       room,
-      isHost: Boolean(session.hostKey),
+      isHost: Boolean(session.hostKey || currentMember?.isHost),
       memberName: session.memberName
     };
   }, [room, session]);
@@ -367,6 +532,17 @@ export function FanCamApp() {
 
           <div className="panel-stack">
             <StatusMessages error={error} notice={notice} />
+            {isSupabaseReady ? (
+              <AuthPanel
+                authEmail={authEmail}
+                authSession={authSession}
+                isAuthBusy={isAuthBusy}
+                onAnonymousSignIn={() => void handleAnonymousSignIn()}
+                onAuthEmailChange={setAuthEmail}
+                onSendMagicLink={handleSendMagicLink}
+                onSignOut={() => void handleSignOut()}
+              />
+            ) : null}
             <section className="panel" aria-labelledby="create-room-title">
               <p className="eyebrow">Host mode</p>
               <h2 id="create-room-title">Start a private room</h2>
@@ -469,6 +645,16 @@ export function FanCamApp() {
           <button className="button ghost" type="button" onClick={leaveRoom}>
             Leave
           </button>
+          {isSupabaseReady ? (
+            <button
+              className="button ghost"
+              disabled={isAuthBusy}
+              type="button"
+              onClick={() => void handleSignOut()}
+            >
+              Sign out
+            </button>
+          ) : null}
         </div>
       </header>
 
@@ -547,6 +733,69 @@ export function FanCamApp() {
         </section>
       </div>
     </main>
+  );
+}
+
+function AuthPanel({
+  authEmail,
+  authSession,
+  isAuthBusy,
+  onAnonymousSignIn,
+  onAuthEmailChange,
+  onSendMagicLink,
+  onSignOut
+}: {
+  authEmail: string;
+  authSession: SupabaseAuthSession | null;
+  isAuthBusy: boolean;
+  onAnonymousSignIn: () => void;
+  onAuthEmailChange: (value: string) => void;
+  onSendMagicLink: (event: FormEvent<HTMLFormElement>) => void;
+  onSignOut: () => void;
+}) {
+  return (
+    <section className="panel" aria-labelledby="auth-title">
+      <p className="eyebrow">Production auth</p>
+      <h2 id="auth-title">{authSession ? "Signed in" : "Sign in to sync rooms"}</h2>
+      {authSession ? (
+        <div className="form-grid">
+          <p className="notice">
+            {authSession.user.email
+              ? `Signed in as ${authSession.user.email}.`
+              : "Signed in anonymously for this device."}
+          </p>
+          <button className="button secondary" disabled={isAuthBusy} onClick={onSignOut}>
+            Sign out
+          </button>
+        </div>
+      ) : (
+        <div className="form-grid">
+          <form className="form-grid" onSubmit={onSendMagicLink}>
+            <label className="field">
+              Email
+              <input
+                className="input"
+                onChange={(event) => onAuthEmailChange(event.target.value)}
+                placeholder="you@example.com"
+                type="email"
+                value={authEmail}
+              />
+            </label>
+            <button className="button" disabled={isAuthBusy || !authEmail}>
+              Send magic link
+            </button>
+          </form>
+          <div className="divider" />
+          <button className="button secondary" disabled={isAuthBusy} onClick={onAnonymousSignIn}>
+            Continue anonymously
+          </button>
+          <p className="muted">
+            Anonymous auth is useful for event demos. Disable it later if every
+            fan should verify email.
+          </p>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -801,12 +1050,17 @@ function StatusMessages({ error, notice }: { error: string; notice: string }) {
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const authHeaders = await getAuthHeaders();
+  const headers = new Headers(init?.headers);
+  headers.set("Content-Type", "application/json");
+
+  for (const [key, value] of Object.entries(authHeaders)) {
+    headers.set(key, value);
+  }
+
   const response = await fetch(url, {
     ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...init?.headers
-    }
+    headers
   });
   const data = (await response.json()) as unknown;
 
@@ -823,6 +1077,19 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   }
 
   return data as T;
+}
+
+async function getAuthHeaders() {
+  const supabase = getSupabaseBrowserClient();
+
+  if (!supabase) {
+    return {};
+  }
+
+  const { data } = await supabase.auth.getSession();
+  const token = data.session?.access_token;
+
+  return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
 function saveSession(session: Session) {

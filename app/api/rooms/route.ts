@@ -1,5 +1,6 @@
 import { json, jsonError } from "@/lib/http";
-import { createRoom } from "@/lib/store";
+import { createRoom } from "@/lib/repository";
+import { getBearerToken } from "@/lib/supabase/server";
 
 export async function POST(request: Request) {
   try {
@@ -9,10 +10,15 @@ export async function POST(request: Request) {
     };
 
     return json(
-      createRoom({
-        roomName: body.roomName ?? "",
-        hostName: body.hostName ?? ""
-      }),
+      await createRoom(
+        {
+          roomName: body.roomName ?? "",
+          hostName: body.hostName ?? ""
+        },
+        {
+          accessToken: getBearerToken(request)
+        }
+      ),
       201
     );
   } catch (error) {

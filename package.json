@@ -10,6 +10,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.108.2",
     "next": "^16.2.9",
     "react": "^19.2.7",
     "react-dom": "^19.2.7"
@@ -26,7 +27,6 @@
     "vitest": "^4.1.9"
   },
   "overrides": {
-    "next": {},
     "postcss": "$postcss"
   }
 }

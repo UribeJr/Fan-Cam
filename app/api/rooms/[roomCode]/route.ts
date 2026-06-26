@@ -1,5 +1,6 @@
 import { json, jsonError } from "@/lib/http";
-import { getRoomSnapshot, joinRoom } from "@/lib/store";
+import { getRoomSnapshot, joinRoom } from "@/lib/repository";
+import { getBearerToken } from "@/lib/supabase/server";
 
 type RouteContext = {
   params: Promise<{
@@ -7,11 +8,15 @@ type RouteContext = {
   }>;
 };
 
-export async function GET(_request: Request, context: RouteContext) {
+export async function GET(request: Request, context: RouteContext) {
   try {
     const { roomCode } = await context.params;
 
-    return json({ room: getRoomSnapshot(roomCode) });
+    return json({
+      room: await getRoomSnapshot(roomCode, {
+        accessToken: getBearerToken(request)
+      })
+    });
   } catch (error) {
     return jsonError(error);
   }
@@ -25,10 +30,15 @@ export async function POST(request: Request, context: RouteContext) {
     };
 
     return json({
-      room: joinRoom({
-        roomCode,
-        memberName: body.memberName ?? ""
-      })
+      room: await joinRoom(
+        {
+          roomCode,
+          memberName: body.memberName ?? ""
+        },
+        {
+          accessToken: getBearerToken(request)
+        }
+      )
     });
   } catch (error) {
     return jsonError(error);

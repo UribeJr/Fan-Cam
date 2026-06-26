@@ -1,5 +1,6 @@
 import { json, jsonError } from "@/lib/http";
-import { submitPhoto } from "@/lib/store";
+import { submitPhoto } from "@/lib/repository";
+import { getBearerToken } from "@/lib/supabase/server";
 
 type RouteContext = {
   params: Promise<{
@@ -18,13 +19,18 @@ export async function POST(request: Request, context: RouteContext) {
     };
 
     return json({
-      room: submitPhoto({
-        roomCode,
-        challengeId: body.challengeId ?? "",
-        memberName: body.memberName ?? "",
-        imageDataUrl: body.imageDataUrl ?? "",
-        caption: body.caption ?? ""
-      })
+      room: await submitPhoto(
+        {
+          roomCode,
+          challengeId: body.challengeId ?? "",
+          memberName: body.memberName ?? "",
+          imageDataUrl: body.imageDataUrl ?? "",
+          caption: body.caption ?? ""
+        },
+        {
+          accessToken: getBearerToken(request)
+        }
+      )
     });
   } catch (error) {
     return jsonError(error);
